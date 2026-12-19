@@ -4,6 +4,17 @@ A GitHub CLI extension for browsing open pull requests in your terminal.
 **PRs on deck** shows PRs you're involved in across repositories. In a GitHub
 checkout, Deck opens **Current repo** first. Press `Tab` to switch views.
 
+## Install
+
+To install a [published release](https://github.com/alesker/gh-deck/releases)
+with an authenticated [GitHub CLI](https://cli.github.com/):
+
+```sh
+gh extension install alesker/gh-deck
+```
+
+Update with `gh extension upgrade deck`. For a source checkout, [build locally](#build-locally).
+
 ## Usage
 
 Run `gh deck`. Use the arrow keys or `hjkl` to move, `o` to open a PR in
