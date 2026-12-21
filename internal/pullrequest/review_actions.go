@@ -1,38 +1,38 @@
-package main
+package pullrequest
 
-type reviewActions uint8
+type ReviewActions uint8
 
 const (
-	reviewPR reviewActions = 1 << iota
-	reReviewPR
-	checkReplies
-	makeChanges
-	resolveComments
-	awaitReview
+	Review ReviewActions = 1 << iota
+	ReReview
+	CheckReplies
+	MakeChanges
+	ResolveComments
+	AwaitReview
 )
 
-func (pr pullRequest) actions() reviewActions {
-	var actions reviewActions
+func (pr PullRequest) Actions() ReviewActions {
+	var actions ReviewActions
 	if pr.ViewerDidAuthor {
 		if pr.ReviewDecision == "CHANGES_REQUESTED" {
-			actions |= makeChanges
+			actions |= MakeChanges
 		}
 		if pr.HasUnresolvedThreads {
-			actions |= resolveComments
+			actions |= ResolveComments
 		}
 		if actions == 0 && pr.ReviewDecision == "REVIEW_REQUIRED" {
-			return awaitReview
+			return AwaitReview
 		}
 		return actions
 	}
 
 	if pr.ChangedSinceReview || (pr.ReviewRequested && !pr.ReviewedAt.IsZero()) {
-		actions = reReviewPR
+		actions = ReReview
 	} else if pr.ReviewRequested {
-		return reviewPR
+		return Review
 	}
 	if pr.HasNewReplies {
-		actions |= checkReplies
+		actions |= CheckReplies
 	}
 	return actions
 }

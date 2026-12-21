@@ -1,7 +1,8 @@
-package main
+package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,12 +11,16 @@ import (
 	"time"
 	"unicode"
 
+	"gh-deck/internal/github"
+	"gh-deck/internal/pullrequest"
+
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/alesker/pearls/tiles"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/charmbracelet/x/term"
 	"github.com/cli/go-gh/v2/pkg/auth"
 	"github.com/cli/go-gh/v2/pkg/repository"
 )
@@ -41,14 +46,28 @@ type deck struct {
 	active           *prView
 	reportAppearance bool
 	refreshInterval  time.Duration
-	limits           map[string]*rateLimit
+	limits           map[string]*github.RateLimit
 	shortcuts        []shortcut
 	input            textinput.Model
 	width            int
 	height           int
 }
 
-func newDeck(ctx context.Context, host string, repo *repository.Repository, cfg config) *deck {
+func Run(ctx context.Context, host string, repo *repository.Repository, cfg Config) error {
+	m := newDeck(ctx, host, repo, cfg)
+	m.reportAppearance = term.IsTerminal(os.Stdout.Fd())
+	_, err := tea.NewProgram(m, tea.WithContext(ctx)).Run()
+	if errors.Is(err, tea.ErrInterrupted) {
+		err = nil
+	}
+	if m.reportAppearance {
+		_, resetErr := os.Stdout.WriteString(ansi.ResetModeLightDark)
+		err = errors.Join(err, resetErr)
+	}
+	return err
+}
+
+func newDeck(ctx context.Context, host string, repo *repository.Repository, cfg Config) *deck {
 	input := textinput.New()
 	input.Prompt = "❯ "
 	styles := input.Styles()
@@ -60,7 +79,7 @@ func newDeck(ctx context.Context, host string, repo *repository.Repository, cfg 
 	m := &deck{
 		ctx: ctx, queueHost: host, input: input,
 		refreshInterval: cfg.RefreshInterval, shortcuts: cfg.Keybindings.PRs,
-		queue: newPRView("PRs on deck", nil), limits: make(map[string]*rateLimit),
+		queue: newPRView("PRs on deck", nil), limits: make(map[string]*github.RateLimit),
 	}
 	if repo != nil {
 		m.views = append(m.views, newPRView("Current repo", repo))
@@ -74,12 +93,12 @@ func newDeck(ctx context.Context, host string, repo *repository.Repository, cfg 
 type deckLoaded struct {
 	view       *prView
 	generation uint64
-	results    deckResults
+	results    github.Results
 	err        error
 }
 
 type reviewRequested struct {
-	pr  pullRequest
+	pr  pullrequest.PullRequest
 	err error
 }
 
@@ -107,10 +126,10 @@ func (m *deck) hostFor(v *prView) string {
 	return m.queueHost
 }
 
-func (m *deck) limitFor(host string) *rateLimit {
+func (m *deck) limitFor(host string) *github.RateLimit {
 	key := auth.NormalizeHostname(host)
 	if m.limits[key] == nil {
-		m.limits[key] = &rateLimit{}
+		m.limits[key] = &github.RateLimit{}
 	}
 	return m.limits[key]
 }
@@ -121,14 +140,14 @@ func (m *deck) load() tea.Cmd {
 	limit := m.limitFor(host)
 	// Adding a PR from the other tab can supersede an in-flight queue refresh.
 	v.generation++
-	if _, paused := limit.pausedUntil(); paused {
+	if _, paused := limit.PausedUntil(); paused {
 		v.operation = idle
 		return nil
 	}
 	v.operation, v.err = loadingDeck, nil
-	generation, unindexed := v.generation, slices.Clone(v.unindexed)
+	generation, unindexed := v.generation, slices.Clone(v.Unindexed)
 	return func() tea.Msg {
-		results, err := refreshDeck(m.ctx, githubOptions(host), limit, v.repo, unindexed)
+		results, err := github.Refresh(m.ctx, host, limit, v.repo, unindexed)
 		return deckLoaded{view: v, generation: generation, results: results, err: err}
 	}
 }
@@ -186,7 +205,7 @@ func (m *deck) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyPressMsg:
 		return m, m.handleKey(msg)
 	case prActivated:
-		for _, pr := range msg.view.prs {
+		for _, pr := range msg.view.PRs {
 			if pr.ID == msg.id {
 				return m, m.runCommand(msg.view, pr.Host, "Open on GitHub", "gh", "pr", "view", "--web", "--", pr.URL)
 			}
@@ -207,11 +226,11 @@ func (m *deck) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			// A paused host already has a status with its retry time. Keep
 			// any command failure that arrived while this refresh was running.
-			if _, paused := m.limitFor(m.hostFor(view)).pausedUntil(); !paused {
+			if _, paused := m.limitFor(m.hostFor(view)).PausedUntil(); !paused {
 				view.err = fmt.Errorf("refresh: %w", msg.err)
 			}
 		} else {
-			view.deckResults = msg.results
+			view.Results = msg.results
 			view.updateTiles()
 		}
 	case reviewRequested:
@@ -228,12 +247,12 @@ func (m *deck) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		queue.notice = fmt.Sprintf("Review requested: %s#%d", pr.RepoName, pr.PrNumber)
 		if !strings.EqualFold(m.queueHost, pr.Host) {
 			m.queueHost = pr.Host
-			queue.deckResults = deckResults{}
+			queue.Results = github.Results{}
 		}
 		pr = m.markReviewRequested(pr)
-		queue.unindexed = upsertPR(queue.unindexed, pr)
-		queue.prs = upsertPR(queue.prs, pr)
-		sortPullRequests(queue.prs)
+		queue.Unindexed = upsertPR(queue.Unindexed, pr)
+		queue.PRs = upsertPR(queue.PRs, pr)
+		github.SortPullRequests(queue.PRs)
 		queue.updateTiles()
 		queue.grid.Select(pr.ID)
 		return m, m.load()
@@ -292,7 +311,7 @@ func (m *deck) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 			continue
 		}
 		if selected {
-			return m.runShortcut(binding, pr.pullRequestRef)
+			return m.runShortcut(binding, pr.Ref)
 		}
 		return nil
 	}
@@ -351,7 +370,7 @@ func (m *deck) updateInput(msg tea.Msg) tea.Cmd {
 
 func (m *deck) submitURL() tea.Cmd {
 	v := m.active
-	ref, err := parsePullRequestURL(m.input.Value())
+	ref, err := pullrequest.ParseURL(m.input.Value())
 	if err != nil {
 		v.err = err
 		return nil
@@ -368,15 +387,15 @@ func (m *deck) submitURL() tea.Cmd {
 	v.operation, v.err = requestingReview, nil
 	limit := m.limitFor(ref.Host)
 	return func() tea.Msg {
-		pr, err := requestOwnReview(m.ctx, ref)
+		pr, err := github.RequestOwnReview(m.ctx, ref)
 		if err != nil {
-			limit.finish(err)
+			limit.Finish(err)
 		}
 		return reviewRequested{pr: pr, err: err}
 	}
 }
 
-func (m *deck) runShortcut(binding shortcut, ref pullRequestRef) tea.Cmd {
+func (m *deck) runShortcut(binding shortcut, ref pullrequest.Ref) tea.Cmd {
 	var command strings.Builder
 	if err := binding.script.Execute(&command, ref); err != nil {
 		m.active.err = fmt.Errorf("%s: %w", binding.Name, err)
@@ -397,17 +416,17 @@ func (m *deck) runCommand(v *prView, host, name, program string, args ...string)
 	return run
 }
 
-func (m *deck) selected() (pullRequest, bool) {
+func (m *deck) selected() (pullrequest.PullRequest, bool) {
 	v := m.active
-	if len(v.prs) == 0 {
-		return pullRequest{}, false
+	if len(v.PRs) == 0 {
+		return pullrequest.PullRequest{}, false
 	}
-	return v.prs[v.grid.Cursor()], true
+	return v.PRs[v.grid.Cursor()], true
 }
 
 // The request response lacks review history, checks and threads. Keep the
 // most recently loaded details and mark the request in both cached views.
-func (m *deck) markReviewRequested(pr pullRequest) pullRequest {
+func (m *deck) markReviewRequested(pr pullrequest.PullRequest) pullrequest.PullRequest {
 	var latest time.Time
 	for _, v := range m.views {
 		loadedAt := v.loadedAt
@@ -421,13 +440,13 @@ func (m *deck) markReviewRequested(pr pullRequest) pullRequest {
 				v.operation, v.loadedAt = idle, time.Time{}
 			}
 		}
-		index := slices.IndexFunc(v.prs, func(item pullRequest) bool { return item.ID == pr.ID })
+		index := slices.IndexFunc(v.PRs, func(item pullrequest.PullRequest) bool { return item.ID == pr.ID })
 		if index < 0 {
 			continue
 		}
-		v.prs[index].ReviewRequested = true
+		v.PRs[index].ReviewRequested = true
 		if loadedAt.After(latest) {
-			pr, latest = v.prs[index], loadedAt
+			pr, latest = v.PRs[index], loadedAt
 		}
 		if v.repo != nil {
 			v.updateTiles()
@@ -436,8 +455,8 @@ func (m *deck) markReviewRequested(pr pullRequest) pullRequest {
 	return pr
 }
 
-func upsertPR(prs []pullRequest, pr pullRequest) []pullRequest {
-	if index := slices.IndexFunc(prs, func(item pullRequest) bool { return item.ID == pr.ID }); index >= 0 {
+func upsertPR(prs []pullrequest.PullRequest, pr pullrequest.PullRequest) []pullrequest.PullRequest {
+	if index := slices.IndexFunc(prs, func(item pullrequest.PullRequest) bool { return item.ID == pr.ID }); index >= 0 {
 		prs[index] = pr
 		return prs
 	}
@@ -484,8 +503,8 @@ func (m *deck) render() string {
 	if m.input.Focused() {
 		return m.addPRView(strings.Join(append(lines, grid), "\n"))
 	}
-	until, paused := m.limitFor(m.hostFor(v)).pausedUntil()
-	if len(v.prs) == 0 && v.operation == idle && v.err == nil && !paused {
+	until, paused := m.limitFor(m.hostFor(v)).PausedUntil()
+	if len(v.PRs) == 0 && v.operation == idle && v.err == nil && !paused {
 		message := " No open pull requests on deck."
 		if v.repo != nil {
 			message = " No open pull requests here."

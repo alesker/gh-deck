@@ -1,4 +1,4 @@
-package main
+package github
 
 import (
 	"bytes"
@@ -8,12 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
-	"regexp"
 	"slices"
-	"strconv"
-	"strings"
 	"time"
+
+	"gh-deck/internal/pullrequest"
 
 	ghapi "github.com/cli/go-gh/v2/pkg/api"
 	"github.com/cli/go-gh/v2/pkg/auth"
@@ -67,64 +65,6 @@ query CurrentRepo($owner: String!, $name: String!, $after: String) {
   }
 }` + prFields
 
-var (
-	hostPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]*$`)
-	prPath      = regexp.MustCompile(`^/([a-zA-Z0-9_-]+)/([a-zA-Z0-9_.-]+)/pull/([0-9]+)(/|$)`)
-)
-
-// These fields are also available to shortcut templates.
-type pullRequestRef struct {
-	Host     string
-	RepoName string
-	PrNumber int
-	URL      string
-}
-
-func parsePullRequestURL(raw string) (pullRequestRef, error) {
-	invalid := fmt.Errorf("paste a full pull request URL: https://HOST/OWNER/REPO/pull/NUMBER")
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Scheme != "https" || u.User != nil ||
-		!hostPattern.MatchString(u.Hostname()) || (u.Port() != "" && u.Port() != "443") {
-		return pullRequestRef{}, invalid
-	}
-	match := prPath.FindStringSubmatch(u.Path)
-	if match == nil || match[2] == "." || match[2] == ".." {
-		return pullRequestRef{}, invalid
-	}
-	number, err := strconv.Atoi(match[3])
-	if err != nil || number <= 0 {
-		return pullRequestRef{}, invalid
-	}
-	host := u.Hostname()
-	repo := match[1] + "/" + match[2]
-	return pullRequestRef{
-		Host:     host,
-		RepoName: repo,
-		PrNumber: number,
-		URL:      fmt.Sprintf("https://%s/%s/pull/%d", host, repo, number),
-	}, nil
-}
-
-type pullRequest struct {
-	pullRequestRef
-	ID                   string
-	Title                string
-	CreatedAt, UpdatedAt time.Time
-	ReviewRequested      bool
-	ViewerDidAuthor      bool
-	ReviewedAt           time.Time
-	ChangedSinceReview   bool
-	HasUnresolvedThreads bool
-	HasNewReplies        bool
-	Author               githubUser
-	Draft                bool
-	ReviewDecision       string
-	CI                   string
-	Conflicts            bool
-	Threads, Comments    *int
-	Additions, Deletions *int // A newly requested PR can lack diff stats until the next search.
-}
-
 type prNode struct {
 	ID, Title, URL, State     string
 	CreatedAt, UpdatedAt      time.Time
@@ -149,19 +89,19 @@ type prNode struct {
 	}
 }
 
-func (node prNode) pullRequest() (pullRequest, error) {
-	ref, err := parsePullRequestURL(node.URL)
+func (node prNode) pullRequest() (pullrequest.PullRequest, error) {
+	ref, err := pullrequest.ParseURL(node.URL)
 	if err != nil {
-		return pullRequest{}, fmt.Errorf("GitHub returned an invalid URL for pull request %s", node.ID)
+		return pullrequest.PullRequest{}, fmt.Errorf("GitHub returned an invalid URL for pull request %s", node.ID)
 	}
-	pr := pullRequest{
-		pullRequestRef: ref, ID: node.ID, Title: node.Title,
+	pr := pullrequest.PullRequest{
+		Ref: ref, ID: node.ID, Title: node.Title,
 		CreatedAt: node.CreatedAt, UpdatedAt: node.UpdatedAt,
-		Author: node.Author, ViewerDidAuthor: node.ViewerDidAuthor,
+		Author: pullrequest.Author(node.Author), ViewerDidAuthor: node.ViewerDidAuthor,
 		Draft: node.IsDraft, Conflicts: node.Mergeable == "CONFLICTING",
 		Additions: node.Additions, Deletions: node.Deletions,
 	}
-	pr.setReviewState(&node)
+	node.setReviewState(&pr)
 	if node.ReviewThreads != nil {
 		pr.Threads = &node.ReviewThreads.TotalCount
 	}
@@ -185,59 +125,58 @@ type prPage struct {
 	PageInfo   pageInfo
 }
 
-type deckResults struct {
-	prs       []pullRequest
-	unindexed []pullRequest
-	partial   bool
+type Results struct {
+	PRs       []pullrequest.PullRequest
+	Unindexed []pullrequest.PullRequest
+	Partial   bool
 }
 
 func githubOptions(host string) ghapi.ClientOptions {
 	return ghapi.ClientOptions{Host: host, Timeout: 20 * time.Second, LogIgnoreEnv: true}
 }
 
-func refreshDeck(ctx context.Context, options ghapi.ClientOptions, limit *rateLimit, repo *repository.Repository, unindexed []pullRequest) (deckResults, error) {
+func Refresh(ctx context.Context, host string, limit *RateLimit, repo *repository.Repository, unindexed []pullrequest.PullRequest) (Results, error) {
+	options := githubOptions(host)
 	// Share one keychain lookup across the transport, GraphQL and REST clients.
+	options.AuthToken, _ = auth.TokenForHost(host)
 	if options.AuthToken == "" {
-		options.AuthToken, _ = auth.TokenForHost(options.Host)
-		if options.AuthToken == "" {
-			return deckResults{}, fmt.Errorf("authentication token not found for host %s", options.Host)
-		}
+		return Results{}, fmt.Errorf("authentication token not found for host %s", host)
 	}
 	// Use go-gh's transport so the configured GitHub CLI Unix socket still works.
 	client, err := ghapi.NewHTTPClient(options)
 	if err != nil {
-		return deckResults{}, err
+		return Results{}, err
 	}
 	transport := &rateLimitTransport{base: client.Transport, limit: limit}
 	options.Transport = transport
 	results, err := fetchDeck(ctx, options, repo, unindexed)
 	if !transport.headerLimited.Load() {
-		limit.finish(err)
+		limit.Finish(err)
 	}
 	return results, err
 }
 
-func fetchDeck(ctx context.Context, options ghapi.ClientOptions, repo *repository.Repository, unindexed []pullRequest) (deckResults, error) {
+func fetchDeck(ctx context.Context, options ghapi.ClientOptions, repo *repository.Repository, unindexed []pullrequest.PullRequest) (Results, error) {
 	client, err := ghapi.NewGraphQLClient(options)
 	if err != nil {
-		return deckResults{}, err
+		return Results{}, err
 	}
-	var results deckResults
+	var results Results
 	if repo != nil {
 		results, err = fetchRepo(ctx, client, *repo)
 	} else {
 		results, err = fetchQueue(ctx, client, options, unindexed)
 	}
 	if err != nil {
-		return deckResults{}, err
+		return Results{}, err
 	}
-	if err := loadReviewFeedback(ctx, client, results.prs); err != nil {
-		return deckResults{}, fmt.Errorf("load review feedback: %w", err)
+	if err := loadReviewFeedback(ctx, client, results.PRs); err != nil {
+		return Results{}, fmt.Errorf("load review feedback: %w", err)
 	}
 	return results, nil
 }
 
-type queueIndex map[string]pullRequest
+type queueIndex map[string]pullrequest.PullRequest
 
 func (index queueIndex) add(nodes []prNode, requested bool) error {
 	for _, node := range nodes {
@@ -254,7 +193,7 @@ func (index queueIndex) add(nodes []prNode, requested bool) error {
 	return nil
 }
 
-func fetchQueue(ctx context.Context, client *ghapi.GraphQLClient, options ghapi.ClientOptions, unindexed []pullRequest) (deckResults, error) {
+func fetchQueue(ctx context.Context, client *ghapi.GraphQLClient, options ghapi.ClientOptions, unindexed []pullrequest.PullRequest) (Results, error) {
 	type searchCursor struct {
 		after *string
 		seen  int
@@ -271,7 +210,7 @@ func fetchQueue(ctx context.Context, client *ghapi.GraphQLClient, options ghapi.
 			"involved": !involved.done, "involvedAfter": involved.after,
 		}, &pages)
 		if err != nil {
-			return deckResults{}, err
+			return Results{}, err
 		}
 		for _, group := range []struct {
 			page      prPage
@@ -284,7 +223,7 @@ func fetchQueue(ctx context.Context, client *ghapi.GraphQLClient, options ghapi.
 		} {
 			page, cursor := group.page, group.cursor
 			if err := byID.add(page.Nodes, group.requested); err != nil {
-				return deckResults{}, err
+				return Results{}, err
 			}
 			// GitHub caps each search independently, before we remove duplicates.
 			cursor.seen += len(page.Nodes)
@@ -297,18 +236,18 @@ func fetchQueue(ctx context.Context, client *ghapi.GraphQLClient, options ghapi.
 
 	unindexed, err := reconcileReviewRequests(ctx, options, byID, unindexed)
 	if err != nil {
-		return deckResults{}, err
+		return Results{}, err
 	}
-	prs := make([]pullRequest, 0, len(byID))
+	prs := make([]pullrequest.PullRequest, 0, len(byID))
 	for _, pr := range byID {
 		prs = append(prs, pr)
 	}
-	sortPullRequests(prs)
-	return deckResults{prs: prs, unindexed: unindexed, partial: partial}, nil
+	SortPullRequests(prs)
+	return Results{PRs: prs, Unindexed: unindexed, Partial: partial}, nil
 }
 
-func fetchRepo(ctx context.Context, client *ghapi.GraphQLClient, repo repository.Repository) (deckResults, error) {
-	var results deckResults
+func fetchRepo(ctx context.Context, client *ghapi.GraphQLClient, repo repository.Repository) (Results, error) {
+	var results Results
 	var after *string
 	for {
 		var data struct {
@@ -318,18 +257,18 @@ func fetchRepo(ctx context.Context, client *ghapi.GraphQLClient, repo repository
 			"owner": repo.Owner, "name": repo.Name, "after": after,
 		}, &data)
 		if err != nil {
-			return deckResults{}, err
+			return Results{}, err
 		}
 		if data.Repository == nil {
-			return deckResults{}, fmt.Errorf("repository %s/%s not found", repo.Owner, repo.Name)
+			return Results{}, fmt.Errorf("repository %s/%s not found", repo.Owner, repo.Name)
 		}
 		page := data.Repository.PullRequests
 		for _, node := range page.Nodes {
 			pr, err := node.pullRequest()
 			if err != nil {
-				return deckResults{}, err
+				return Results{}, err
 			}
-			results.prs = append(results.prs, pr)
+			results.PRs = append(results.PRs, pr)
 		}
 		if !page.PageInfo.HasNextPage {
 			return results, nil
@@ -338,8 +277,8 @@ func fetchRepo(ctx context.Context, client *ghapi.GraphQLClient, repo repository
 	}
 }
 
-func sortPullRequests(prs []pullRequest) {
-	slices.SortFunc(prs, func(a, b pullRequest) int {
+func SortPullRequests(prs []pullrequest.PullRequest) {
+	slices.SortFunc(prs, func(a, b pullrequest.PullRequest) int {
 		if a.ReviewRequested != b.ReviewRequested {
 			if a.ReviewRequested {
 				return -1
@@ -371,7 +310,7 @@ type restPullRequest struct {
 
 // Apply REST data to the cached PR without losing GraphQL-only details
 // while the review request is still absent from search.
-func (r restPullRequest) asPending(pr pullRequest) pullRequest {
+func (r restPullRequest) asPending(pr pullrequest.PullRequest) pullrequest.PullRequest {
 	pr.ID, pr.Title, pr.Draft = r.ID, cmp.Or(r.Title, pr.Title), r.Draft
 	pr.ReviewRequested = true
 	pr.CreatedAt = cmp.Or(r.CreatedAt, pr.CreatedAt)
@@ -380,12 +319,12 @@ func (r restPullRequest) asPending(pr pullRequest) pullRequest {
 	pr.Deletions = cmp.Or(r.Deletions, pr.Deletions)
 	pr.Comments = cmp.Or(r.Comments, pr.Comments)
 	if pr.Author.Name == "" && r.User.Login != "" {
-		pr.Author = r.User
+		pr.Author = pullrequest.Author(r.User)
 	}
 	return pr
 }
 
-func (ref pullRequestRef) apiPath() string {
+func apiPath(ref pullrequest.Ref) string {
 	return fmt.Sprintf("repos/%s/pulls/%d", ref.RepoName, ref.PrNumber)
 }
 
@@ -400,7 +339,7 @@ func currentLogin(ctx context.Context, client *ghapi.RESTClient) (string, error)
 	return viewer.Login, nil
 }
 
-func requestOwnReview(ctx context.Context, ref pullRequestRef) (pullRequest, error) {
+func RequestOwnReview(ctx context.Context, ref pullrequest.Ref) (pullrequest.PullRequest, error) {
 	options := githubOptions(ref.Host)
 	// A 301 or 302 could turn the review POST into a successful GET.
 	options.CheckRedirect = func(*http.Request, []*http.Request) error {
@@ -408,34 +347,34 @@ func requestOwnReview(ctx context.Context, ref pullRequestRef) (pullRequest, err
 	}
 	client, err := ghapi.NewRESTClient(options)
 	if err != nil {
-		return pullRequest{}, err
+		return pullrequest.PullRequest{}, err
 	}
 
 	login, err := currentLogin(ctx, client)
 	if err != nil {
-		return pullRequest{}, err
+		return pullrequest.PullRequest{}, err
 	}
 
 	body, err := json.Marshal(struct {
 		Reviewers []string `json:"reviewers"`
 	}{Reviewers: []string{login}})
 	if err != nil {
-		return pullRequest{}, err
+		return pullrequest.PullRequest{}, err
 	}
 	var pr restPullRequest
-	if err := client.DoWithContext(ctx, http.MethodPost, ref.apiPath()+"/requested_reviewers", bytes.NewReader(body), &pr); err != nil {
-		return pullRequest{}, err
+	if err := client.DoWithContext(ctx, http.MethodPost, apiPath(ref)+"/requested_reviewers", bytes.NewReader(body), &pr); err != nil {
+		return pullrequest.PullRequest{}, err
 	}
 	if pr.State != "open" {
-		return pullRequest{}, fmt.Errorf("the pull request is no longer open")
+		return pullrequest.PullRequest{}, fmt.Errorf("the pull request is no longer open")
 	}
-	return pr.asPending(pullRequest{pullRequestRef: ref}), nil
+	return pr.asPending(pullrequest.PullRequest{Ref: ref}), nil
 }
 
 // Search may lag behind a successful write. While a request is missing from
 // search, keep it only if the PR still directly lists the current user.
-func reconcileReviewRequests(ctx context.Context, options ghapi.ClientOptions, indexed queueIndex, unindexed []pullRequest) ([]pullRequest, error) {
-	var missing []pullRequest
+func reconcileReviewRequests(ctx context.Context, options ghapi.ClientOptions, indexed queueIndex, unindexed []pullrequest.PullRequest) ([]pullrequest.PullRequest, error) {
+	var missing []pullrequest.PullRequest
 	for _, pr := range unindexed {
 		if !indexed[pr.ID].ReviewRequested {
 			missing = append(missing, pr)
@@ -453,10 +392,10 @@ func reconcileReviewRequests(ctx context.Context, options ghapi.ClientOptions, i
 	if err != nil {
 		return nil, err
 	}
-	var awaitingSearch []pullRequest
+	var awaitingSearch []pullrequest.PullRequest
 	for _, pr := range missing {
 		var current restPullRequest
-		if err := client.DoWithContext(ctx, http.MethodGet, pr.apiPath(), nil, &current); err != nil {
+		if err := client.DoWithContext(ctx, http.MethodGet, apiPath(pr.Ref), nil, &current); err != nil {
 			if httpErr, ok := errors.AsType[*ghapi.HTTPError](err); ok && (httpErr.StatusCode == http.StatusNotFound || httpErr.StatusCode == http.StatusGone) {
 				delete(indexed, pr.ID)
 				continue

@@ -9,9 +9,8 @@ import (
 	"os/exec"
 	"path/filepath"
 
-	tea "charm.land/bubbletea/v2"
-	"github.com/charmbracelet/x/ansi"
-	"github.com/charmbracelet/x/term"
+	"gh-deck/internal/tui"
+
 	"github.com/cli/go-gh/v2/pkg/auth"
 	ghconfig "github.com/cli/go-gh/v2/pkg/config"
 	"github.com/cli/go-gh/v2/pkg/repository"
@@ -45,9 +44,9 @@ func run(args []string) error {
 	if path == "" {
 		path = filepath.Join(ghconfig.ConfigDir(), "deck.yml")
 	}
-	cfg, err := loadConfig(path)
+	cfg, err := tui.LoadConfig(path)
 	if errors.Is(err, os.ErrNotExist) && *configPath == "" {
-		cfg, err = defaultConfig(), nil
+		cfg, err = tui.DefaultConfig(), nil
 	}
 	if err != nil {
 		return err
@@ -56,17 +55,7 @@ func run(args []string) error {
 	host, _ := auth.DefaultHost()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	m := newDeck(ctx, host, currentRepo(ctx), cfg)
-	m.reportAppearance = term.IsTerminal(os.Stdout.Fd())
-	_, err = tea.NewProgram(m, tea.WithContext(ctx)).Run()
-	if errors.Is(err, tea.ErrInterrupted) {
-		err = nil
-	}
-	if m.reportAppearance {
-		_, resetErr := os.Stdout.WriteString(ansi.ResetModeLightDark)
-		err = errors.Join(err, resetErr)
-	}
-	return err
+	return tui.Run(ctx, host, currentRepo(ctx), cfg)
 }
 
 func currentRepo(ctx context.Context) *repository.Repository {

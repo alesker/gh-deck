@@ -1,9 +1,12 @@
-package main
+package tui
 
 import (
 	"fmt"
 	"strings"
 	"time"
+
+	"gh-deck/internal/github"
+	"gh-deck/internal/pullrequest"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -15,7 +18,7 @@ type prView struct {
 	title string
 	repo  *repository.Repository
 	grid  tiles.Model
-	deckResults
+	github.Results
 	operation  operation
 	generation uint64
 	loadedAt   time.Time
@@ -61,7 +64,7 @@ func (m *deck) tabLabel(v *prView) string {
 func (m *deck) tabBar() string {
 	if len(m.views) == 1 {
 		title := " " + m.active.title
-		if m.active.partial {
+		if m.active.Partial {
 			title += "  ·  Partial results"
 		}
 		return heading.Render(title)
@@ -89,7 +92,7 @@ type queueCounts struct {
 	pending, reviewed, yours, other int
 }
 
-func countQueue(prs []pullRequest) queueCounts {
+func countQueue(prs []pullrequest.PullRequest) queueCounts {
 	var counts queueCounts
 	for _, pr := range prs {
 		switch {
@@ -110,7 +113,7 @@ func (m *deck) summary() string {
 	v := m.active
 	if repo := v.repo; repo != nil {
 		drafts := 0
-		for _, pr := range v.prs {
+		for _, pr := range v.PRs {
 			if pr.Draft {
 				drafts++
 			}
@@ -119,14 +122,14 @@ func (m *deck) summary() string {
 		if drafts == 1 {
 			label = "draft"
 		}
-		return fmt.Sprintf("%s/%s/%s  ·  %d open  ·  %d %s", repo.Host, singleLine(repo.Owner), singleLine(repo.Name), len(v.prs), drafts, label)
+		return fmt.Sprintf("%s/%s/%s  ·  %d open  ·  %d %s", repo.Host, singleLine(repo.Owner), singleLine(repo.Name), len(v.PRs), drafts, label)
 	}
-	counts := countQueue(v.prs)
+	counts := countQueue(v.PRs)
 	summary := fmt.Sprintf("%s  ·  %d to review  ·  %d reviewed  ·  %d yours", m.queueHost, counts.pending, counts.reviewed, counts.yours)
 	if counts.other > 0 {
 		summary += fmt.Sprintf("  ·  %d other", counts.other)
 	}
-	if v.partial && len(m.views) > 1 {
+	if v.Partial && len(m.views) > 1 {
 		summary = "Partial results  ·  " + summary
 	}
 	return summary
@@ -160,8 +163,8 @@ func (v *prView) resize(width, height int) {
 
 func (v *prView) updateTiles() {
 	width := v.grid.Measure(v.grid.Width()).TileWidth
-	items := make([]tiles.Tile, len(v.prs))
-	for i, pr := range v.prs {
+	items := make([]tiles.Tile, len(v.PRs))
+	for i, pr := range v.PRs {
 		items[i] = prTile(pr, v.repo != nil, width)
 	}
 	v.grid.SetItems(items)

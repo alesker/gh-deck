@@ -1,10 +1,12 @@
-package main
+package tui
 
 import (
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
+
+	"gh-deck/internal/pullrequest"
 
 	"charm.land/lipgloss/v2"
 	"github.com/alesker/pearls/tiles"
@@ -18,7 +20,7 @@ var (
 	waiting     = lipgloss.NewStyle().Foreground(lipgloss.Yellow)
 )
 
-func renderAuthor(pr pullRequest) string {
+func renderAuthor(pr pullrequest.PullRequest) string {
 	style := authorStyle
 	if pr.ViewerDidAuthor {
 		style = viewerStyle
@@ -32,7 +34,7 @@ func renderAuthor(pr pullRequest) string {
 	return ""
 }
 
-func prTile(pr pullRequest, currentRepo bool, width int) tiles.Tile {
+func prTile(pr pullrequest.PullRequest, currentRepo bool, width int) tiles.Tile {
 	number := fmt.Sprintf("#%d", pr.PrNumber)
 
 	// Reserve the corners, padding around the PR label and one border cell.
@@ -112,7 +114,7 @@ func detailPair(width int, left, right string) string {
 	return left + strings.Repeat(" ", room-cells.String(left)) + dim.Render(right)
 }
 
-func prInfo(pr pullRequest, width int, now time.Time) string {
+func prInfo(pr pullrequest.PullRequest, width int, now time.Time) string {
 	const (
 		createdIcon = "\uf271" // Calendar plus
 		updatedIcon = "\uf1da" // History
@@ -127,35 +129,35 @@ func prInfo(pr pullRequest, width int, now time.Time) string {
 	return detailPair(width, renderAuthor(pr), strings.Join(ages, " · "))
 }
 
-func renderReviewActions(actions reviewActions, width int) string {
+func renderReviewActions(actions pullrequest.ReviewActions, width int) string {
 	style := waiting.Bold(true)
 	switch actions {
-	case makeChanges | resolveComments:
+	case pullrequest.MakeChanges | pullrequest.ResolveComments:
 		const both = "Make changes; resolve comments"
 		if lipgloss.Width(both) > width {
 			return style.Render("Update PR; resolve comments")
 		}
 		return style.Render(both)
-	case makeChanges:
+	case pullrequest.MakeChanges:
 		return style.Render("Make changes")
-	case resolveComments:
+	case pullrequest.ResolveComments:
 		return style.Render("Resolve comments")
-	case awaitReview:
+	case pullrequest.AwaitReview:
 		return dim.Render("Awaiting review")
-	case reReviewPR | checkReplies:
+	case pullrequest.ReReview | pullrequest.CheckReplies:
 		return style.Render("Re-review; check replies")
-	case reReviewPR:
+	case pullrequest.ReReview:
 		return style.Render("Re-review")
-	case reviewPR:
+	case pullrequest.Review:
 		return style.Render("Review")
-	case checkReplies:
+	case pullrequest.CheckReplies:
 		return style.Render("Check replies")
 	default:
 		return dim.Render("No review action")
 	}
 }
 
-func discussionCounts(pr pullRequest, format func(int) string) string {
+func discussionCounts(pr pullrequest.PullRequest, format func(int) string) string {
 	const (
 		threadsIcon  = "\ueb86" // List tree
 		commentsIcon = "\uea6b" // Comment
@@ -170,7 +172,7 @@ func discussionCounts(pr pullRequest, format func(int) string) string {
 	return strings.Join(counts, " · ")
 }
 
-func reviewStatus(pr pullRequest) string {
+func reviewStatus(pr pullrequest.PullRequest) string {
 	if pr.Draft {
 		return heading.Render(" Work in progress ")
 	}
@@ -188,7 +190,7 @@ func reviewStatus(pr pullRequest) string {
 	}
 }
 
-func prChecks(pr pullRequest, width int) string {
+func prChecks(pr pullrequest.PullRequest, width int) string {
 	var ci string
 	switch pr.CI {
 	case "SUCCESS":
@@ -217,10 +219,10 @@ func prChecks(pr pullRequest, width int) string {
 			left = ci + " · " + negative.Bold(true).Render("!")
 		}
 	}
-	return renderReviewActions(pr.actions(), width) + "\n" + detailPair(width, left, counts)
+	return renderReviewActions(pr.Actions(), width) + "\n" + detailPair(width, left, counts)
 }
 
-func lineChanges(pr pullRequest, format func(int) string) string {
+func lineChanges(pr pullrequest.PullRequest, format func(int) string) string {
 	if pr.Additions == nil || pr.Deletions == nil {
 		return ""
 	}

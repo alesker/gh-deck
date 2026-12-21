@@ -1,4 +1,4 @@
-package main
+package github
 
 import (
 	"errors"
@@ -14,19 +14,19 @@ import (
 )
 
 // Both tabs can have a refresh in flight against the same GitHub host.
-type rateLimit struct {
+type RateLimit struct {
 	mu    sync.Mutex
 	until time.Time
 	delay time.Duration
 }
 
-func (l *rateLimit) pausedUntil() (time.Time, bool) {
+func (l *RateLimit) PausedUntil() (time.Time, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.until, time.Now().Before(l.until)
 }
 
-func (l *rateLimit) pause(headers http.Header) {
+func (l *RateLimit) pause(headers http.Header) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -52,7 +52,7 @@ func (l *rateLimit) pause(headers http.Header) {
 	}
 }
 
-func (l *rateLimit) finish(err error) {
+func (l *RateLimit) Finish(err error) {
 	if err == nil {
 		l.mu.Lock()
 		if !l.until.After(time.Now()) {
@@ -85,7 +85,7 @@ func rateLimitMessage(message string) bool {
 // for HTTP errors, so inspect successful responses before GraphQL decoding.
 type rateLimitTransport struct {
 	base  http.RoundTripper
-	limit *rateLimit
+	limit *RateLimit
 	// Each refresh pages sequentially, with its own transport. Count a limit
 	// from the last response's headers only once, even if its body reports it too.
 	headerLimited atomic.Bool
@@ -93,7 +93,7 @@ type rateLimitTransport struct {
 
 func (t *rateLimitTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// A previous page or another tab may have exhausted the quota.
-	if until, paused := t.limit.pausedUntil(); paused {
+	if until, paused := t.limit.PausedUntil(); paused {
 		if req.Body != nil {
 			req.Body.Close()
 		}

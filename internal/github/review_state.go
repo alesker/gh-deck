@@ -1,4 +1,4 @@
-package main
+package github
 
 import (
 	"context"
@@ -7,10 +7,12 @@ import (
 	"strings"
 	"time"
 
+	"gh-deck/internal/pullrequest"
+
 	ghapi "github.com/cli/go-gh/v2/pkg/api"
 )
 
-func (pr *pullRequest) setReviewState(node *prNode) {
+func (node *prNode) setReviewState(pr *pullrequest.PullRequest) {
 	review := node.ViewerLatestReview
 	pr.ReviewDecision = node.ReviewDecision
 	pr.ReviewRequested = node.ViewerLatestReviewRequest != nil
@@ -22,15 +24,15 @@ func (pr *pullRequest) setReviewState(node *prNode) {
 		review.Commit.OID != node.HeadRefOID
 }
 
-func (index queueIndex) confirmRequest(cached pullRequest, current restPullRequest, login string) (pullRequest, bool) {
+func (index queueIndex) confirmRequest(cached pullrequest.PullRequest, current restPullRequest, login string) (pullrequest.PullRequest, bool) {
 	if current.State != "open" {
 		delete(index, cached.ID)
-		return pullRequest{}, false
+		return pullrequest.PullRequest{}, false
 	}
 	if !slices.ContainsFunc(current.RequestedReviewers, func(user githubUser) bool {
 		return strings.EqualFold(user.Login, login)
 	}) {
-		return pullRequest{}, false
+		return pullrequest.PullRequest{}, false
 	}
 	// The reviewed search can already have full details while the
 	// pending search is still catching up with the new request.
@@ -98,8 +100,8 @@ type threadPage struct {
 }
 
 // Fetch discussion metadata only after the search results have been deduplicated.
-func loadReviewFeedback(ctx context.Context, client *ghapi.GraphQLClient, prs []pullRequest) error {
-	var candidates []*pullRequest
+func loadReviewFeedback(ctx context.Context, client *ghapi.GraphQLClient, prs []pullrequest.PullRequest) error {
+	var candidates []*pullrequest.PullRequest
 	for i := range prs {
 		pr := &prs[i]
 		if pr.Threads != nil && *pr.Threads > 0 && (pr.ViewerDidAuthor || !pr.ReviewedAt.IsZero()) {
@@ -116,7 +118,7 @@ func loadReviewFeedback(ctx context.Context, client *ghapi.GraphQLClient, prs []
 			return err
 		}
 		for i, pr := range batch {
-			if err := pr.loadThreads(ctx, client, pages[i]); err != nil {
+			if err := loadThreads(ctx, client, pr, pages[i]); err != nil {
 				return err
 			}
 		}
@@ -146,7 +148,7 @@ func fetchThreadPages(ctx context.Context, client *ghapi.GraphQLClient, ids []st
 	return pages, nil
 }
 
-func (pr *pullRequest) loadThreads(ctx context.Context, client *ghapi.GraphQLClient, page threadPage) error {
+func loadThreads(ctx context.Context, client *ghapi.GraphQLClient, pr *pullrequest.PullRequest, page threadPage) error {
 	pr.HasUnresolvedThreads, pr.HasNewReplies = false, false
 	for {
 		for _, thread := range page.Nodes {

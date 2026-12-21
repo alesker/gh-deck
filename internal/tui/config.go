@@ -1,4 +1,4 @@
-package main
+package tui
 
 import (
 	"errors"
@@ -12,15 +12,15 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-type config struct {
+type Config struct {
 	RefreshInterval time.Duration `yaml:"refreshInterval"`
 	Keybindings     struct {
 		PRs []shortcut `yaml:"prs"`
 	} `yaml:"keybindings"`
 }
 
-func defaultConfig() config {
-	return config{RefreshInterval: time.Minute}
+func DefaultConfig() Config {
+	return Config{RefreshInterval: time.Minute}
 }
 
 type shortcut struct {
@@ -30,33 +30,33 @@ type shortcut struct {
 	script  *template.Template
 }
 
-func loadConfig(path string) (config, error) {
+func LoadConfig(path string) (Config, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return config{}, err
+		return Config{}, err
 	}
 	defer f.Close()
 
-	cfg := defaultConfig()
+	cfg := DefaultConfig()
 	if err := yaml.NewDecoder(f).Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
-		return config{}, fmt.Errorf("%s: %w", path, err)
+		return Config{}, fmt.Errorf("%s: %w", path, err)
 	}
 	if cfg.RefreshInterval <= 0 {
-		return config{}, fmt.Errorf("%s: refreshInterval must be positive (for example, 15s)", path)
+		return Config{}, fmt.Errorf("%s: refreshInterval must be positive (for example, 15s)", path)
 	}
 
 	seen := make(map[string]bool)
 	for i := range cfg.Keybindings.PRs {
 		binding := &cfg.Keybindings.PRs[i]
 		if binding.Key == "" || strings.TrimSpace(binding.Command) == "" {
-			return config{}, fmt.Errorf("%s: keybindings.prs entry %d needs a key and command", path, i+1)
+			return Config{}, fmt.Errorf("%s: keybindings.prs entry %d needs a key and command", path, i+1)
 		}
 		switch binding.Key {
 		case "a", "o", "r", "q", "enter", "up", "down", "left", "right", "j", "k", "pgup", "pgdown", "ctrl+c":
-			return config{}, fmt.Errorf("%s: shortcut %q is reserved for a Deck action", path, binding.Key)
+			return Config{}, fmt.Errorf("%s: shortcut %q is reserved for a Deck action", path, binding.Key)
 		}
 		if seen[binding.Key] {
-			return config{}, fmt.Errorf("%s: duplicate shortcut %q", path, binding.Key)
+			return Config{}, fmt.Errorf("%s: duplicate shortcut %q", path, binding.Key)
 		}
 		seen[binding.Key] = true
 		if binding.Name == "" {
@@ -64,7 +64,7 @@ func loadConfig(path string) (config, error) {
 		}
 		binding.script, err = template.New(binding.Key).Parse(binding.Command)
 		if err != nil {
-			return config{}, fmt.Errorf("%s: shortcut %s: %w", path, binding.Key, err)
+			return Config{}, fmt.Errorf("%s: shortcut %s: %w", path, binding.Key, err)
 		}
 	}
 	return cfg, nil
