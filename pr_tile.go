@@ -33,33 +33,28 @@ func renderAuthor(pr pullRequest) string {
 }
 
 func prTile(pr pullRequest, currentRepo bool, width int) tiles.Tile {
-	suffix := fmt.Sprintf("#%d", pr.PrNumber)
-	if pr.Draft {
-		suffix += " Draft"
-	} else if currentRepo {
-		suffix += " " + heading.Foreground(lipgloss.Blue).Render("Open")
-	}
+	number := fmt.Sprintf("#%d", pr.PrNumber)
 
 	// Reserve the corners, padding around the PR label and one border cell.
 	room := width - 5
 	changes := lineChanges(pr, strconv.Itoa)
-	if lipgloss.Width(suffix+changes) > room {
+	if lipgloss.Width(number+changes) > room {
 		changes = lineChanges(pr, compactCount)
 	}
 	// Clip only the repository name. Drop left label padding as a last resort.
-	available := room - lipgloss.Width(suffix+changes)
+	available := room - lipgloss.Width(number+changes)
 	var repo string
 	if !currentRepo && available >= lipgloss.Width("…") {
 		repo = trim(pr.RepoName, available)
 	}
-	label := repo + suffix
+	label := repo + number
 	if available >= 0 {
 		label = " " + label + " "
 	}
 	return tiles.Tile{
 		ID: pr.ID, Height: tileHeight,
 		TopLeft: heading.Render(label), TopRight: changes,
-		BottomRight: reviewDecision(pr.ReviewDecision),
+		BottomRight: reviewStatus(pr),
 		Content: tiles.ContentFunc(func(inner int) string {
 			return prTitle(pr.Title, inner) + "\n" +
 				prInfo(pr, inner, time.Now()) + "\n" + prChecks(pr, inner)
@@ -175,14 +170,19 @@ func discussionCounts(pr pullRequest, format func(int) string) string {
 	return strings.Join(counts, " · ")
 }
 
-func reviewDecision(decision string) string {
-	switch decision {
+func reviewStatus(pr pullRequest) string {
+	if pr.Draft {
+		return heading.Render(" Work in progress ")
+	}
+	switch pr.ReviewDecision {
 	case "APPROVED":
 		return heading.Foreground(lipgloss.BrightGreen).Render(" Approved ")
 	case "CHANGES_REQUESTED":
 		return heading.Foreground(lipgloss.BrightRed).Render(" Changes requested ")
 	case "REVIEW_REQUIRED":
 		return heading.Foreground(lipgloss.BrightYellow).Render(" Needs review ")
+	case "":
+		return heading.Foreground(lipgloss.BrightYellow).Render(" Waiting for review ")
 	default:
 		return ""
 	}
