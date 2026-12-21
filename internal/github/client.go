@@ -1,6 +1,7 @@
 package github
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -10,8 +11,37 @@ import (
 	"sync/atomic"
 	"time"
 
+	"gh-deck/internal/pullrequest"
+
 	ghapi "github.com/cli/go-gh/v2/pkg/api"
+	"github.com/cli/go-gh/v2/pkg/auth"
+	"github.com/cli/go-gh/v2/pkg/repository"
 )
+
+func clientOptions(host string) ghapi.ClientOptions {
+	return ghapi.ClientOptions{Host: host, Timeout: 20 * time.Second, LogIgnoreEnv: true}
+}
+
+func Refresh(ctx context.Context, host string, limit *RateLimit, repo *repository.Repository, unindexed []pullrequest.PullRequest) (pullrequest.Results, error) {
+	options := clientOptions(host)
+	// Share one keychain lookup across the transport, GraphQL and REST clients.
+	options.AuthToken, _ = auth.TokenForHost(host)
+	if options.AuthToken == "" {
+		return pullrequest.Results{}, fmt.Errorf("authentication token not found for host %s", host)
+	}
+	// Use go-gh's transport so the configured GitHub CLI Unix socket still works.
+	client, err := ghapi.NewHTTPClient(options)
+	if err != nil {
+		return pullrequest.Results{}, err
+	}
+	transport := &rateLimitTransport{base: client.Transport, limit: limit}
+	options.Transport = transport
+	results, err := fetchDeck(ctx, options, repo, unindexed)
+	if !transport.headerLimited.Load() {
+		limit.Finish(err)
+	}
+	return results, err
+}
 
 // Both tabs can have a refresh in flight against the same GitHub host.
 type RateLimit struct {

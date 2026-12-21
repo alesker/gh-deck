@@ -4,47 +4,12 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"gh-deck/internal/pullrequest"
 
 	ghapi "github.com/cli/go-gh/v2/pkg/api"
 )
-
-func (node *prNode) setReviewState(pr *pullrequest.PullRequest) {
-	review := node.ViewerLatestReview
-	pr.ReviewDecision = node.ReviewDecision
-	pr.ReviewRequested = node.ViewerLatestReviewRequest != nil
-	pr.ReviewedAt = review.SubmittedAt
-
-	// A comment or title edit also advances updatedAt. Only compare known commits.
-	pr.ChangedSinceReview = !pr.ReviewedAt.IsZero() &&
-		review.Commit.OID != "" && node.HeadRefOID != "" &&
-		review.Commit.OID != node.HeadRefOID
-}
-
-func (index queueIndex) confirmRequest(cached pullrequest.PullRequest, current restPullRequest, login string) (pullrequest.PullRequest, bool) {
-	if current.State != "open" {
-		delete(index, cached.ID)
-		return pullrequest.PullRequest{}, false
-	}
-	if !slices.ContainsFunc(current.RequestedReviewers, func(user githubUser) bool {
-		return strings.EqualFold(user.Login, login)
-	}) {
-		return pullrequest.PullRequest{}, false
-	}
-	// The reviewed search can already have full details while the
-	// pending search is still catching up with the new request.
-	pending, found := index[cached.ID]
-	if found {
-		pending.ReviewRequested = true
-	} else {
-		pending = current.asPending(cached)
-	}
-	index[pending.ID] = pending
-	return pending, true
-}
 
 const commentFields = `
 fragment ThreadCommentsPage on PullRequestReviewCommentConnection {
@@ -104,7 +69,7 @@ func loadReviewFeedback(ctx context.Context, client *ghapi.GraphQLClient, prs []
 	var candidates []*pullrequest.PullRequest
 	for i := range prs {
 		pr := &prs[i]
-		if pr.Threads != nil && *pr.Threads > 0 && (pr.ViewerDidAuthor || !pr.ReviewedAt.IsZero()) {
+		if pr.NeedsFeedback() {
 			candidates = append(candidates, pr)
 		}
 	}
@@ -152,20 +117,16 @@ func loadThreads(ctx context.Context, client *ghapi.GraphQLClient, pr *pullreque
 	pr.HasUnresolvedThreads, pr.HasNewReplies = false, false
 	for {
 		for _, thread := range page.Nodes {
-			// A thread whose opening comment is still a draft needs no action.
-			if thread.IsResolved || len(thread.Comments.Nodes) == 0 || thread.Comments.Nodes[0].State != "SUBMITTED" {
-				continue
+			activity := pullrequest.Thread{
+				Resolved:         thread.IsResolved,
+				OpeningSubmitted: len(thread.Comments.Nodes) > 0 && thread.Comments.Nodes[0].State == "SUBMITTED",
 			}
-			pr.HasUnresolvedThreads = true
-			if pr.ViewerDidAuthor {
-				return nil
+			if activity.Unresolved() && !pr.ViewerDidAuthor {
+				if err := thread.loadComments(ctx, client, &activity); err != nil {
+					return err
+				}
 			}
-			replied, err := thread.hasReply(ctx, client, pr.ReviewedAt)
-			if err != nil {
-				return err
-			}
-			if replied {
-				pr.HasNewReplies = true
+			if pr.RecordThread(activity) {
 				return nil
 			}
 		}
@@ -180,25 +141,16 @@ func loadThreads(ctx context.Context, client *ghapi.GraphQLClient, pr *pullreque
 	}
 }
 
-func (thread reviewThread) hasReply(ctx context.Context, client *ghapi.GraphQLClient, reviewedAt time.Time) (bool, error) {
-	// Drafts may be written out of order. Compare publication times across pages.
-	var mine, others time.Time
+func (thread reviewThread) loadComments(ctx context.Context, client *ghapi.GraphQLClient, activity *pullrequest.Thread) error {
 	page := thread.Comments
 	for {
 		for _, comment := range page.Nodes {
-			if comment.State != "SUBMITTED" {
-				continue
-			}
-			if comment.ViewerDidAuthor {
-				if comment.PublishedAt.After(mine) {
-					mine = comment.PublishedAt
-				}
-			} else if comment.PublishedAt.After(others) {
-				others = comment.PublishedAt
+			if comment.State == "SUBMITTED" {
+				activity.AddComment(comment.ViewerDidAuthor, comment.PublishedAt)
 			}
 		}
 		if !page.PageInfo.HasNextPage {
-			return !mine.IsZero() && others.After(mine) && others.After(reviewedAt), nil
+			return nil
 		}
 		var data struct {
 			Node *struct{ Comments commentPage }
@@ -207,10 +159,10 @@ func (thread reviewThread) hasReply(ctx context.Context, client *ghapi.GraphQLCl
 			"id": thread.ID, "after": page.PageInfo.EndCursor,
 		}, &data)
 		if err != nil {
-			return false, err
+			return err
 		}
 		if data.Node == nil {
-			return false, fmt.Errorf("missing review thread %s", thread.ID)
+			return fmt.Errorf("missing review thread %s", thread.ID)
 		}
 		page = data.Node.Comments
 	}

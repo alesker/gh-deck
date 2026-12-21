@@ -22,8 +22,8 @@ func TestGitHub(t *testing.T) {
 
 func describeQueue() {
 	It("includes open drafts across repositories and excludes closed and merged PRs", func() {
-		index := queueIndex{}
-		Expect(index.add([]prNode{
+		index := pullrequest.Queue{}
+		Expect(addSearchResults(index, []prNode{
 			{ID: "mine", State: "OPEN", URL: "https://github.com/org/api/pull/1", ViewerDidAuthor: true},
 			{ID: "draft", State: "OPEN", URL: "https://github.com/org/site/pull/1", IsDraft: true},
 			{ID: "closed", State: "CLOSED", URL: "https://github.com/org/api/pull/2"},
@@ -39,24 +39,14 @@ func describeQueue() {
 	It("keeps a direct request once regardless of which search finds it first", func() {
 		a := prNode{ID: "a", State: "OPEN", URL: "https://github.com/org/api/pull/1"}
 		b := prNode{ID: "b", State: "OPEN", URL: "https://github.com/org/api/pull/2"}
-		index := queueIndex{}
-		Expect(index.add([]prNode{a}, false)).To(Succeed())
-		Expect(index.add([]prNode{a, b}, true)).To(Succeed())
-		Expect(index.add([]prNode{b}, false)).To(Succeed())
+		index := pullrequest.Queue{}
+		Expect(addSearchResults(index, []prNode{a}, false)).To(Succeed())
+		Expect(addSearchResults(index, []prNode{a, b}, true)).To(Succeed())
+		Expect(addSearchResults(index, []prNode{b}, false)).To(Succeed())
 
 		Expect(index).To(HaveLen(2))
 		Expect(index["a"].ReviewRequested).To(BeTrue())
 		Expect(index["b"].ReviewRequested).To(BeTrue())
-	})
-
-	It("puts direct requests first and sorts each group by latest update", func() {
-		first := pullrequest.PullRequest{ID: "first", ReviewRequested: true, UpdatedAt: time.Unix(2, 0)}
-		second := pullrequest.PullRequest{ID: "second", ReviewRequested: true, UpdatedAt: time.Unix(1, 0)}
-		third := pullrequest.PullRequest{ID: "third", UpdatedAt: time.Unix(4, 0)}
-		last := pullrequest.PullRequest{ID: "last", UpdatedAt: time.Unix(3, 0)}
-		prs := []pullrequest.PullRequest{last, second, third, first}
-		SortPullRequests(prs)
-		Expect(prs).To(Equal([]pullrequest.PullRequest{first, second, third, last}))
 	})
 }
 
@@ -109,7 +99,7 @@ func describeReviewActions() {
 		Entry("your later answer clears the reminder even out of order", reviewed, thread(mine, answer, reply), pullrequest.ReviewActions(0)),
 		Entry("another review clears the reminder", pullrequest.PullRequest{ReviewedAt: answer.PublishedAt}, open, pullrequest.ReviewActions(0)),
 		Entry("resolving the thread clears the reminder", reviewed, resolved, pullrequest.ReviewActions(0)),
-		Entry("draft participation does not count", reviewed, thread(draft, reply), pullrequest.ReviewActions(0)),
+		Entry("draft participation does not count", reviewed, thread(reply, draft), pullrequest.ReviewActions(0)),
 	)
 }
 
@@ -126,8 +116,8 @@ func describeReviewRequests() {
 	}
 
 	It("keeps a confirmed request while search lags without losing review history", func() {
-		index := queueIndex{}
-		pending, ok := index.confirmRequest(unindexed, request, "me")
+		index := pullrequest.Queue{}
+		pending, ok := request.confirmRequest(index, unindexed, "me")
 		Expect(ok).To(BeTrue())
 		want := unindexed
 		want.Title = request.Title
@@ -138,8 +128,8 @@ func describeReviewRequests() {
 	It("prefers fresh details already returned by another search", func() {
 		fresh := cached
 		fresh.Title, fresh.CI = "Updated", "PENDING"
-		index := queueIndex{fresh.ID: fresh}
-		pending, ok := index.confirmRequest(unindexed, request, "me")
+		index := pullrequest.Queue{fresh.ID: fresh}
+		pending, ok := request.confirmRequest(index, unindexed, "me")
 		Expect(ok).To(BeTrue())
 		fresh.ReviewRequested = true
 		Expect(pending).To(Equal(fresh))
@@ -147,14 +137,14 @@ func describeReviewRequests() {
 	})
 
 	It("drops a withdrawn request but keeps other involvement until the PR closes", func() {
-		index := queueIndex{cached.ID: cached}
-		_, ok := index.confirmRequest(unindexed, request, "someone-else")
+		index := pullrequest.Queue{cached.ID: cached}
+		_, ok := request.confirmRequest(index, unindexed, "someone-else")
 		Expect(ok).To(BeFalse())
 		Expect(index[cached.ID]).To(Equal(cached))
 
 		closed := request
 		closed.State = "closed"
-		_, ok = index.confirmRequest(unindexed, closed, "me")
+		_, ok = closed.confirmRequest(index, unindexed, "me")
 		Expect(ok).To(BeFalse())
 		Expect(index).To(BeEmpty())
 	})

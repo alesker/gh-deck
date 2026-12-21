@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
-	"text/template"
 	"time"
 
 	"go.yaml.in/yaml/v3"
@@ -21,13 +19,6 @@ type Config struct {
 
 func DefaultConfig() Config {
 	return Config{RefreshInterval: time.Minute}
-}
-
-type shortcut struct {
-	Key     string `yaml:"key"`
-	Name    string `yaml:"name"`
-	Command string `yaml:"command"`
-	script  *template.Template
 }
 
 func LoadConfig(path string) (Config, error) {
@@ -45,27 +36,8 @@ func LoadConfig(path string) (Config, error) {
 		return Config{}, fmt.Errorf("%s: refreshInterval must be positive (for example, 15s)", path)
 	}
 
-	seen := make(map[string]bool)
-	for i := range cfg.Keybindings.PRs {
-		binding := &cfg.Keybindings.PRs[i]
-		if binding.Key == "" || strings.TrimSpace(binding.Command) == "" {
-			return Config{}, fmt.Errorf("%s: keybindings.prs entry %d needs a key and command", path, i+1)
-		}
-		switch binding.Key {
-		case "a", "o", "r", "q", "enter", "up", "down", "left", "right", "j", "k", "pgup", "pgdown", "ctrl+c":
-			return Config{}, fmt.Errorf("%s: shortcut %q is reserved for a Deck action", path, binding.Key)
-		}
-		if seen[binding.Key] {
-			return Config{}, fmt.Errorf("%s: duplicate shortcut %q", path, binding.Key)
-		}
-		seen[binding.Key] = true
-		if binding.Name == "" {
-			binding.Name = binding.Key
-		}
-		binding.script, err = template.New(binding.Key).Parse(binding.Command)
-		if err != nil {
-			return Config{}, fmt.Errorf("%s: shortcut %s: %w", path, binding.Key, err)
-		}
+	if err := prepareShortcuts(cfg.Keybindings.PRs); err != nil {
+		return Config{}, fmt.Errorf("%s: %w", path, err)
 	}
 	return cfg, nil
 }

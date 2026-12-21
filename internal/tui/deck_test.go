@@ -8,7 +8,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"gh-deck/internal/github"
 	"gh-deck/internal/pullrequest"
 
 	ghapi "github.com/cli/go-gh/v2/pkg/api"
@@ -19,23 +18,9 @@ import (
 
 func TestDeck(t *testing.T) {
 	RegisterFailHandler(Fail)
-	Describe("Queue composition", describeQueue)
 	Describe("Review requests", describeReviewRequests)
 	Describe("Refresh policy", func() { describeRefreshPolicy(t) })
 	RunSpecs(t, "Deck")
-}
-
-func describeQueue() {
-	reviewed := time.Unix(1, 0)
-	DescribeTable("counts each PR in one category", func(pr pullrequest.PullRequest, want queueCounts) {
-		Expect(countQueue([]pullrequest.PullRequest{pr})).To(Equal(want))
-	},
-		Entry("your own PR takes priority over review history", pullrequest.PullRequest{ViewerDidAuthor: true, ReviewedAt: reviewed}, queueCounts{yours: 1}),
-		Entry("a direct request is pending", pullrequest.PullRequest{ReviewRequested: true}, queueCounts{pending: 1}),
-		Entry("a changed head is pending", pullrequest.PullRequest{ReviewedAt: reviewed, ChangedSinceReview: true}, queueCounts{pending: 1}),
-		Entry("a reply alone stays reviewed", pullrequest.PullRequest{ReviewedAt: reviewed, HasNewReplies: true}, queueCounts{reviewed: 1}),
-		Entry("other involvement", pullrequest.PullRequest{}, queueCounts{other: 1}),
-	)
 }
 
 func describeReviewRequests() {
@@ -58,7 +43,7 @@ func describeReviewRequests() {
 	It("updates both views and ignores a repository refresh that predates the request", func() {
 		m, current := deckWithPR()
 		m.load()
-		stale := deckLoaded{view: current, generation: current.generation, results: github.Results{PRs: []pullrequest.PullRequest{cached}}}
+		stale := deckLoaded{view: current, generation: current.generation, results: pullrequest.Results{PRs: []pullrequest.PullRequest{cached}}}
 		m.switchView(m.queue)
 		m.Update(deckLoaded{view: m.queue, generation: m.queue.generation})
 		m.Update(reviewRequested{pr: request})
@@ -84,6 +69,7 @@ func describeReviewRequests() {
 		Expect(m.queue.PRs).To(Equal([]pullrequest.PullRequest{incoming}))
 		Expect(m.queue.Unindexed).To(Equal([]pullrequest.PullRequest{incoming}))
 		Expect(m.hostFor(current)).To(Equal("github.com"))
+		Expect(current.PRs).To(Equal([]pullrequest.PullRequest{cached}))
 	})
 
 	It("leaves the queue and cached PR unchanged when GitHub refuses a request", func() {
@@ -139,7 +125,7 @@ func describeRefreshPolicy(t *testing.T) {
 
 	It("lets an in-flight refresh complete on its original view without starting another", func() {
 		m.load()
-		result := github.Results{PRs: []pullrequest.PullRequest{{ID: "pr"}}}
+		result := pullrequest.Results{PRs: []pullrequest.PullRequest{{ID: "pr"}}}
 		update := deckLoaded{view: current, generation: current.generation, results: result}
 		m.Update(refreshTick{})
 		m.switchView(m.queue)
@@ -152,7 +138,7 @@ func describeRefreshPolicy(t *testing.T) {
 
 	It("keeps cached results and reports a failed refresh", func() {
 		pr := pullrequest.PullRequest{ID: "pr", HasNewReplies: true}
-		current.Results = github.Results{PRs: []pullrequest.PullRequest{pr}, Partial: true}
+		current.Results = pullrequest.Results{PRs: []pullrequest.PullRequest{pr}, Partial: true}
 		m.load()
 		offline := errors.New("offline")
 		m.Update(deckLoaded{view: current, generation: current.generation, err: offline})
@@ -175,10 +161,10 @@ func describeRefreshPolicy(t *testing.T) {
 			m.switchView(m.queue)
 			Expect(m.queue.operation).To(Equal(idle))
 			synctest.Sleep(wait - time.Second)
-			m.switchView(current)
-			Expect(current.operation).To(Equal(idle))
+			m.Update(refreshTick{})
+			Expect(m.queue.operation).To(Equal(idle))
 			synctest.Sleep(time.Second)
-			m.switchView(m.queue)
+			m.Update(refreshTick{})
 			Expect(m.queue.operation).To(Equal(loadingDeck))
 		})
 	},

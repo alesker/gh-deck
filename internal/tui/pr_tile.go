@@ -1,17 +1,15 @@
 package tui
 
 import (
-	"fmt"
-	"strconv"
 	"strings"
 	"time"
-
-	"gh-deck/internal/pullrequest"
 
 	"charm.land/lipgloss/v2"
 	"github.com/alesker/pearls/tiles"
 	"github.com/clipperhouse/displaywidth"
 )
+
+const tileHeight = 7
 
 var (
 	authorStyle = lipgloss.NewStyle().Foreground(lipgloss.Blue)
@@ -20,52 +18,35 @@ var (
 	waiting     = lipgloss.NewStyle().Foreground(lipgloss.Yellow)
 )
 
-func renderAuthor(pr pullrequest.PullRequest) string {
-	style := authorStyle
-	if pr.ViewerDidAuthor {
-		style = viewerStyle
-	}
-	if name := singleLine(pr.Author.Name); name != "" {
-		return style.Render(name)
-	}
-	if login := singleLine(pr.Author.Login); login != "" {
-		return style.Render("@" + login)
-	}
-	return ""
-}
-
-func prTile(pr pullrequest.PullRequest, currentRepo bool, width int) tiles.Tile {
-	number := fmt.Sprintf("#%d", pr.PrNumber)
-
+func prTile(item prTileItem, width int) tiles.Tile {
 	// Reserve the corners, padding around the PR label and one border cell.
-	room := width - 5
-	changes := lineChanges(pr, strconv.Itoa)
-	if lipgloss.Width(number+changes) > room {
-		changes = lineChanges(pr, compactCount)
+	room := width - 5 - lipgloss.Width(item.number)
+	changes := lineChanges(item.additions.full, item.deletions.full)
+	if lipgloss.Width(changes) > room {
+		changes = lineChanges(item.additions.compact, item.deletions.compact)
 	}
 	// Clip only the repository name. Drop left label padding as a last resort.
-	available := room - lipgloss.Width(number+changes)
-	var repo string
-	if !currentRepo && available >= lipgloss.Width("…") {
-		repo = trim(pr.RepoName, available)
+	available := room - lipgloss.Width(changes)
+	left := item.number
+	if available >= lipgloss.Width("…") {
+		left = trim(item.repo, available) + left
 	}
-	label := repo + number
 	if available >= 0 {
-		label = " " + label + " "
+		left = " " + left + " "
 	}
 	return tiles.Tile{
-		ID: pr.ID, Height: tileHeight,
-		TopLeft: heading.Render(label), TopRight: changes,
-		BottomRight: reviewStatus(pr),
+		ID: item.id, Height: tileHeight,
+		TopLeft: heading.Render(left), TopRight: changes,
+		BottomRight: renderStatus(item),
 		Content: tiles.ContentFunc(func(inner int) string {
-			return prTitle(pr.Title, inner) + "\n" +
-				prInfo(pr, inner, time.Now()) + "\n" + prChecks(pr, inner)
+			return prTitle(item.title, inner) + "\n" +
+				prInfo(item, inner, time.Now()) + "\n" +
+				renderAction(item, inner) + "\n" + prChecks(item, inner)
 		}),
 	}
 }
 
 func prTitle(title string, width int) string {
-	title = singleLine(title)
 	// Match Pearls' cell widths, including keycaps that start with an ASCII digit.
 	cells := displaywidth.Options{EastAsianWidth: lipgloss.Width("…") == 2}
 
@@ -89,20 +70,6 @@ func prTitle(title string, width int) string {
 	return first + "\n" + cells.TruncateString(second, width, "…")
 }
 
-func relativeAge(t, now time.Time) string {
-	age := now.Sub(t)
-	switch {
-	case age >= 24*time.Hour:
-		return fmt.Sprintf("%dd", age/(24*time.Hour))
-	case age >= time.Hour:
-		return fmt.Sprintf("%dh", age/time.Hour)
-	case age >= time.Minute:
-		return fmt.Sprintf("%dm", age/time.Minute)
-	default:
-		return "now"
-	}
-}
-
 // The right column is a single dim group, including separators between values.
 func detailPair(width int, left, right string) string {
 	cells := displaywidth.Options{ControlSequences: true, EastAsianWidth: lipgloss.Width("…") == 2}
@@ -114,104 +81,89 @@ func detailPair(width int, left, right string) string {
 	return left + strings.Repeat(" ", room-cells.String(left)) + dim.Render(right)
 }
 
-func prInfo(pr pullrequest.PullRequest, width int, now time.Time) string {
+func prInfo(item prTileItem, width int, now time.Time) string {
 	const (
 		createdIcon = "\uf271" // Calendar plus
 		updatedIcon = "\uf1da" // History
 	)
 	var ages []string
-	if !pr.CreatedAt.IsZero() {
-		ages = append(ages, createdIcon+" "+relativeAge(pr.CreatedAt, now))
+	if created := relativeAge(item.createdAt, now); created != "" {
+		ages = append(ages, createdIcon+" "+created)
 	}
-	if !pr.UpdatedAt.IsZero() {
-		ages = append(ages, updatedIcon+" "+relativeAge(pr.UpdatedAt, now))
+	if updated := relativeAge(item.updatedAt, now); updated != "" {
+		ages = append(ages, updatedIcon+" "+updated)
 	}
-	return detailPair(width, renderAuthor(pr), strings.Join(ages, " · "))
+	style := authorStyle
+	if item.viewerDidAuthor {
+		style = viewerStyle
+	}
+	return detailPair(width, style.Render(item.author), strings.Join(ages, " · "))
 }
 
-func renderReviewActions(actions pullrequest.ReviewActions, width int) string {
-	style := waiting.Bold(true)
-	switch actions {
-	case pullrequest.MakeChanges | pullrequest.ResolveComments:
-		const both = "Make changes; resolve comments"
-		if lipgloss.Width(both) > width {
-			return style.Render("Update PR; resolve comments")
-		}
-		return style.Render(both)
-	case pullrequest.MakeChanges:
-		return style.Render("Make changes")
-	case pullrequest.ResolveComments:
-		return style.Render("Resolve comments")
-	case pullrequest.AwaitReview:
-		return dim.Render("Awaiting review")
-	case pullrequest.ReReview | pullrequest.CheckReplies:
-		return style.Render("Re-review; check replies")
-	case pullrequest.ReReview:
-		return style.Render("Re-review")
-	case pullrequest.Review:
-		return style.Render("Review")
-	case pullrequest.CheckReplies:
-		return style.Render("Check replies")
-	default:
-		return dim.Render("No review action")
+func renderAction(item prTileItem, width int) string {
+	text := item.action.full
+	if item.action.compact != "" && lipgloss.Width(text) > width {
+		text = item.action.compact
 	}
+	if item.actionable {
+		return waiting.Bold(true).Render(text)
+	}
+	return dim.Render(text)
 }
 
-func discussionCounts(pr pullrequest.PullRequest, format func(int) string) string {
+func discussionCounts(threads, comments string) string {
 	const (
 		threadsIcon  = "\ueb86" // List tree
 		commentsIcon = "\uea6b" // Comment
 	)
 	var counts []string
-	if pr.Threads != nil {
-		counts = append(counts, threadsIcon+" "+format(*pr.Threads))
+	if threads != "" {
+		counts = append(counts, threadsIcon+" "+threads)
 	}
-	if pr.Comments != nil {
-		counts = append(counts, commentsIcon+" "+format(*pr.Comments))
+	if comments != "" {
+		counts = append(counts, commentsIcon+" "+comments)
 	}
 	return strings.Join(counts, " · ")
 }
 
-func reviewStatus(pr pullrequest.PullRequest) string {
-	if pr.Draft {
-		return heading.Render(" Work in progress ")
-	}
-	switch pr.ReviewDecision {
-	case "APPROVED":
-		return heading.Foreground(lipgloss.BrightGreen).Render(" Approved ")
-	case "CHANGES_REQUESTED":
-		return heading.Foreground(lipgloss.BrightRed).Render(" Changes requested ")
-	case "REVIEW_REQUIRED":
-		return heading.Foreground(lipgloss.BrightYellow).Render(" Needs review ")
-	case "":
-		return heading.Foreground(lipgloss.BrightYellow).Render(" Waiting for review ")
-	default:
+func renderStatus(item prTileItem) string {
+	if item.status == "" {
 		return ""
 	}
+	style := heading
+	switch item.statusState {
+	case success:
+		style = style.Foreground(lipgloss.BrightGreen)
+	case failure:
+		style = style.Foreground(lipgloss.BrightRed)
+	case pending:
+		style = style.Foreground(lipgloss.BrightYellow)
+	}
+	return style.Render(" " + item.status + " ")
 }
 
-func prChecks(pr pullrequest.PullRequest, width int) string {
+func prChecks(item prTileItem, width int) string {
 	var ci string
-	switch pr.CI {
-	case "SUCCESS":
+	switch item.ci {
+	case success:
 		ci = positive.Render("CI ✓")
-	case "FAILURE", "ERROR":
+	case failure:
 		ci = negative.Render("CI ✗")
-	case "PENDING", "EXPECTED":
+	case pending:
 		ci = waiting.Render("CI \uea77") // Codicons sync
 	default:
 		ci = lipgloss.NewStyle().Foreground(lipgloss.BrightBlack).Render("CI")
 	}
 	left := ci
-	if pr.Conflicts {
-		left += " · " + negative.Bold(true).Render("Conflicts")
+	if item.conflict != "" {
+		left += " · " + negative.Bold(true).Render(item.conflict)
 	}
-	counts := discussionCounts(pr, strconv.Itoa)
+	counts := discussionCounts(item.threads.full, item.comments.full)
 	fits := func() bool { return lipgloss.Width(left)+1+lipgloss.Width(counts) <= width }
 	if !fits() {
-		counts = discussionCounts(pr, compactCount)
+		counts = discussionCounts(item.threads.compact, item.comments.compact)
 	}
-	if pr.Conflicts && !fits() {
+	if item.conflict != "" && !fits() {
 		left = strings.Replace(left, " · ", "·", 1)
 		counts = strings.Replace(counts, " · ", "·", 1)
 		// Double-width icons and two large counts can still crowd out the warning.
@@ -219,35 +171,19 @@ func prChecks(pr pullrequest.PullRequest, width int) string {
 			left = ci + " · " + negative.Bold(true).Render("!")
 		}
 	}
-	return renderReviewActions(pr.Actions(), width) + "\n" + detailPair(width, left, counts)
+	return detailPair(width, left, counts)
 }
 
-func lineChanges(pr pullrequest.PullRequest, format func(int) string) string {
-	if pr.Additions == nil || pr.Deletions == nil {
-		return ""
-	}
+func lineChanges(added, deleted string) string {
 	var counts []string
-	if *pr.Additions > 0 {
-		counts = append(counts, heading.Foreground(lipgloss.BrightGreen).Render("+"+format(*pr.Additions)))
+	if added != "" {
+		counts = append(counts, heading.Foreground(lipgloss.BrightGreen).Render(added))
 	}
-	if *pr.Deletions > 0 {
-		counts = append(counts, heading.Foreground(lipgloss.BrightRed).Render("−"+format(*pr.Deletions)))
+	if deleted != "" {
+		counts = append(counts, heading.Foreground(lipgloss.BrightRed).Render(deleted))
 	}
 	if len(counts) == 0 {
 		return ""
 	}
 	return " " + strings.Join(counts, " ") + " "
-}
-
-func compactCount(n int) string {
-	switch {
-	case n >= 1_000_000_000:
-		return fmt.Sprintf("%dB", n/1_000_000_000)
-	case n >= 1_000_000:
-		return fmt.Sprintf("%dM", n/1_000_000)
-	case n >= 10_000:
-		return fmt.Sprintf("%dk", n/1_000)
-	default:
-		return strconv.Itoa(n)
-	}
 }
